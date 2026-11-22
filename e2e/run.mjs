@@ -2150,6 +2150,112 @@ await step('Estúdio: proporção do fundo (9:16 vertical) no palco, na miniatur
   await pg.close();
 });
 
+await step('vídeos mais rápidos: trechos gerados em segundo plano (Worker) e fundo em vídeo MP4 lido quadro a quadro, igual ao original', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cs-fast-'));
+  const src = join(dir, 'fundo.mp4');
+  // H.264 com quadros B (a ordem de decodificação é diferente da de exibição) e quadro-chave a cada 2 s
+  const ff = spawnSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=30:duration=4', '-c:v', 'libx264', '-bf', '2', '-g', '60', '-pix_fmt', 'yuv420p', src]);
+  if (ff.status !== 0) return console.log('      (ffmpeg ausente: pulei)');
+  const pg = await ctx.newPage();
+  watch(pg, 'vídeos rápidos');
+  const workers = [];
+  pg.on('worker', (w) => workers.push(w.url()));
+  await pg.goto(BASE);
+  await pg.getByRole('button', { name: /Novo louvor/i }).first().click();
+  await pg.locator('dialog input').first().fill('Fundo em vídeo');
+  await pg.locator('dialog textarea').first().fill('Santo\n\nDigno\n\nAleluia');
+  await pg.getByRole('button', { name: /Criar e abrir/i }).click();
+  await pg.waitForURL(/#\/edit\//);
+  const pid = pg.url().split('/edit/')[1];
+  await pg.getByRole('radiogroup', { name: 'Escopo das alterações' }).getByRole('radio', { name: 'Todos' }).click();
+  await pg.getByRole('tab', { name: 'Fundo', exact: true }).click();
+  await pg.locator('.props').getByRole('radio', { name: 'Vídeo', exact: true }).click();
+  await pg.locator('.props input[type=file]').setInputFiles(src); // o vídeo enviado já vira o fundo
+  await pg.waitForTimeout(1500);
+  const bg = (await idbGet(pg, 'projects', pid)).theme.background;
+  assert(bg.kind === 'video' && bg.mediaId, `fundo em vídeo salvo (${bg.kind})`);
+  // texto pequeno embaixo: a parte de cima do quadro é só o vídeo
+  await pg.getByRole('button', { name: /Exportar vídeos/ }).click();
+  await pg.locator('dialog').getByRole('radio', { name: '720p' }).click();
+  await pg.getByRole('button', { name: /^Gerar 3 vídeos$/ }).click();
+  await pg.getByRole('button', { name: /Baixar tudo/ }).waitFor({ timeout: 240000 });
+  assert(workers.some((u) => /export-worker/.test(u)), `gerado em segundo plano (workers: ${workers.join(', ') || 'nenhum'})`);
+  const [dl] = await Promise.all([pg.waitForEvent('download'), pg.getByRole('button', { name: /Baixar tudo/ }).click()]);
+  const zip = join(dir, 'v.zip');
+  await dl.saveAs(zip);
+  assert(spawnSync('unzip', ['-o', '-q', zip, '-d', dir]).status === 0, 'ZIP inválido');
+  const mp4s = readdirSync(dir).filter((f) => /^0\d - .*\.mp4$/.test(f)).sort();
+  assert(mp4s.length === 3, `3 vídeos (${mp4s.join(', ')})`);
+  // quadros em vários instantes (inclusive depois de 4 s, quando o fundo dá a volta): a faixa de cima é o
+  // quadro CERTO do original (o fundo tem contraste/escurecer, então compara pela correlação, não pela cor)
+  const band = (file, t) => spawnSync('ffmpeg', ['-v', 'error', '-ss', String(t), '-i', file, '-frames:v', '1', '-vf', 'scale=640:360,crop=104:36:0:0,format=gray', '-f', 'rawvideo', '-pix_fmt', 'gray', '-'], { maxBuffer: 1 << 24 }).stdout;
+  const corr = (a, b) => {
+    const n = Math.min(a.length, b.length);
+    let ma = 0, mb = 0;
+    for (let i = 0; i < n; i++) { ma += a[i]; mb += b[i]; }
+    ma /= n; mb /= n;
+    let ab = 0, aa = 0, bb = 0;
+    for (let i = 0; i < n; i++) { const x = a[i] - ma, y = b[i] - mb; ab += x * y; aa += x * x; bb += y * y; }
+    return ab / Math.sqrt(aa * bb || 1);
+  };
+  for (const t of [0.5, 2.2, 5.1]) {
+    const a = band(join(dir, mp4s[0]), t + 0.001);
+    const scores = [-2, -1, 0, 1, 2].map((k) => corr(a, band(src, ((t % 4) + k / 30 + 4) % 4 + 0.001)));
+    const best = scores.indexOf(Math.max(...scores)) - 2;
+    assert(best === 0 && scores[2] > 0.9, `fundo em ${t}s: quadro certo do original (deslocamento ${best}, correlação ${scores.map((x) => x.toFixed(3)).join(' ')})`);
+  }
+  await pg.close();
+});
+
+await step('vídeo gerado em segundo plano sai igual ao gerado na página (fonte embutida, sombra, animação)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cs-same-'));
+  const pg = await ctx.newPage();
+  watch(pg, 'worker = página');
+  let spawned = 0;
+  pg.on('worker', () => spawned++);
+  await pg.goto(BASE);
+  await pg.getByRole('button', { name: /Novo louvor/i }).first().click();
+  await pg.locator('dialog input').first().fill('Igual');
+  await pg.locator('dialog textarea').first().fill('Grande é o Senhor');
+  await pg.getByRole('button', { name: /Criar e abrir/i }).click();
+  await pg.waitForURL(/#\/edit\//);
+  await pg.locator('.surface [data-w]').first().waitFor();
+  await pg.getByRole('tab', { name: 'Texto', exact: true }).click();
+  await pg.getByRole('combobox', { name: 'Fonte', exact: true }).click();
+  await pg.getByRole('option', { name: 'Bebas Neue', exact: true }).click();
+  await pg.waitForTimeout(1200);
+  const exportOnce = async (parallel, name) => {
+    await pg.evaluate((v) => localStorage.setItem('cs:export-parallel', JSON.stringify(v)), parallel);
+    await pg.getByRole('button', { name: /Exportar vídeos/ }).click();
+    await pg.locator('dialog').getByRole('radio', { name: '720p' }).click();
+    await pg.getByRole('button', { name: /^Gerar 1 vídeo/ }).click();
+    const get = pg.locator('dialog').getByRole('button', { name: /^Baixar/ }).first();
+    await get.waitFor({ timeout: 120000 });
+    const [dl] = await Promise.all([pg.waitForEvent('download'), get.click()]);
+    const f = join(dir, name + (dl.suggestedFilename().endsWith('.zip') ? '.zip' : '.mp4'));
+    await dl.saveAs(f);
+    if (f.endsWith('.zip')) {
+      spawnSync('unzip', ['-o', '-q', f, '-d', join(dir, name)]);
+      return join(dir, name, readdirSync(join(dir, name)).find((x) => x.endsWith('.mp4')));
+    }
+    return f;
+  };
+  const viaWorker = await exportOnce(true, 'worker');
+  assert(spawned === 1, `1º vídeo gerado num Worker (${spawned})`);
+  await pg.reload();
+  await pg.locator('.surface [data-w]').first().waitFor();
+  const viaPage = await exportOnce(false, 'page');
+  assert(spawned === 1, `2º vídeo gerado na página (${spawned})`);
+  await pg.evaluate(() => localStorage.removeItem('cs:export-parallel'));
+  for (const t of ['0.3', '3']) {
+    const r = spawnSync('ffmpeg', ['-ss', t, '-i', viaWorker, '-ss', t, '-i', viaPage, '-frames:v', '1', '-lavfi', 'psnr', '-f', 'null', '-'], { encoding: 'utf8' });
+    const m = /average:([\d.]+|inf)/.exec(r.stderr);
+    const db = m ? (m[1] === 'inf' ? 99 : parseFloat(m[1])) : NaN;
+    assert(db > 40, `quadro em ${t}s igual nos dois (PSNR ${db} dB)`);
+  }
+  await pg.close();
+});
+
 await step('nenhum erro de console durante todo o fluxo', async () => {
   assert(consoleErrors.length === 0, `${consoleErrors.length} erro(s):\n      ${consoleErrors.slice(0, 5).join('\n      ')}`);
 });

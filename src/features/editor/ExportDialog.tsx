@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { SupportCard, supportDue } from '../support/SupportCard';
 import { LuCheck, LuDownload, LuFolderDown, LuFiles, LuMinimize2, LuPlay, LuTriangleAlert, LuX } from 'react-icons/lu';
-import { cancelJob, clearJob, exportJobs, markSeen, startJob, useExportJob, type JobProgress } from '../export/exportJob';
+import { cancelJob, clearJob, exportJobs, markSeen, startJob, useExportJob } from '../export/exportJob';
 import { slideText } from '../../core/defaults';
 import { canEncodeVideo } from '../../core/export/encode';
 import {
@@ -81,11 +81,9 @@ function ExportBody({ onClose }: { onClose: () => void }) {
     const current = editorStore.get().project!;
     const settings = { ...prefs, slideIds: chosen.map((s) => s.id) };
     const ok = startJob({ kind: 'song', ownerId: current.id, title: current.name, zipName: zipFileName(current) }, async (r) => {
-      let at: JobProgress = { index: 0, total: settings.slideIds.length, name: '', fraction: 0 };
       return exportClips(current, settings, {
         signal: r.signal,
-        onClipStart: (index, total, name) => r.progress((at = { index, total, name, fraction: 0 })),
-        onProgress: (fraction) => r.progress((at = { ...at, fraction })),
+        onStatus: (st) => r.progress({ index: st.done, total: st.total, name: st.name, fraction: st.running, active: st.active }),
         onClip: (c) => r.file(c),
       });
     });
@@ -181,7 +179,8 @@ function ExportBody({ onClose }: { onClose: () => void }) {
       <ul className="xd-list" aria-label={tr('Trechos a exportar')}>
         {slides.map((s, i) => {
           const clip = clips.find((c) => c.slideId === s.id);
-          const current = running && progress?.index !== undefined && chosen[progress.index]?.id === s.id;
+          const now = running ? progress?.active?.[s.id] : undefined;
+          const current = now !== undefined;
           return (
             <li key={s.id} data-state={clip ? 'done' : current ? 'now' : undefined}>
               <label>
@@ -208,7 +207,7 @@ function ExportBody({ onClose }: { onClose: () => void }) {
                   </button>
                 </span>
               )}
-              {current && <span className="xd-now">{Math.round((progress?.fraction ?? 0) * 100)}%</span>}
+              {current && <span className="xd-now">{Math.round((now ?? 0) * 100)}%</span>}
               {clip && !current && <LuCheck className="xd-ok" aria-hidden />}
             </li>
           );
@@ -225,10 +224,12 @@ function ExportBody({ onClose }: { onClose: () => void }) {
       {running && progress && (
         <div className="xd-progress" role="status" aria-live="polite">
           <div className="xd-bar">
-            <i style={{ width: `${((progress.index + progress.fraction) / progress.total) * 100}%` }} />
+            <i style={{ width: `${Math.min(100, ((progress.index + progress.fraction) / progress.total) * 100)}%` }} />
           </div>
           <span>
-            {tr('Gerando')}{' '}{progress.index + 1}{' '}{tr('de')}{' '}{progress.total}: {progress.name}
+            {Object.keys(progress.active ?? {}).length > 1
+              ? tr('{0} de {1} prontos · gerando {2} ao mesmo tempo', progress.index, progress.total, Object.keys(progress.active ?? {}).length)
+              : `${tr('Gerando')} ${Math.min(progress.index + 1, progress.total)} ${tr('de')} ${progress.total}: ${progress.name}`}
           </span>
         </div>
       )}

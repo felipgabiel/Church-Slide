@@ -145,6 +145,34 @@ Saída: `01 - vem sobre mim SENHOR.mp4`, `02 - …` (a numeração segue a ordem
 ordenarem certo), em 720p/1080p/4K, 30 ou 60 fps. Opções: baixar tudo em `.zip`, baixar separados ou salvar
 numa pasta (File System Access API, Chrome/Edge). Trechos sem texto são pulados.
 
+### Velocidade da exportação
+
+Medido com `node e2e/bench.mjs` (quanto cada parte custa por quadro: fundo, letra, codificador). O que deixava lento
+e o que mudou:
+
+- **Vários trechos ao mesmo tempo (`pool.ts`, `worker.ts`, `clip.ts`).** A medição da letra continua na página (usa o DOM);
+  desenho e codificação vão para Workers com `OffscreenCanvas`, um por núcleo (deixando um para a página, no máximo 4:
+  codificadores de vídeo têm limite de sessões). O Worker declara as mesmas `@font-face` da página (endereços tirados das
+  folhas de estilo) e as fontes de "Minhas fontes" (lidas do IndexedDB), e carrega só as que o trecho usa. Trecho cujo
+  Worker falhe é gerado na página, como antes. `makeCanvas` (`core/canvas.ts`) dá um `<canvas>` na página e um
+  `OffscreenCanvas` no Worker, com a mesma API. Desligável em *Configurações → Vídeos → Velocidade*. O build gera
+  `assets/export-worker-[hash].js` e passa o nome para o app (`__EXPORT_WORKER__`); nos testes de harness, sem Worker.
+- **Fundo em vídeo lido em sequência (`videoFrames.ts`).** Antes, cada quadro mandava o `<video>` pular para o instante
+  certo, e cada pulo decodifica de novo desde o último quadro-chave (~130 ms por quadro aqui). Agora o MP4/MOV H.264 é
+  lido direto (caixas `moov/stbl`: tamanhos, posições, `stts`/`ctts`, quadros-chave) e decodificado uma vez, em ordem, com
+  `VideoDecoder` (~18 ms). Conferido quadro a quadro contra o `<video>`, inclusive com quadros B e dando a volta no loop.
+  WebM, HEVC, vídeo girado e MP4 fragmentado ficam no caminho antigo (só na página). Vale também para vídeos dentro de
+  fundos do Estúdio (`mediaFrames.ts`).
+- **Fundos do Estúdio (`design/paint.ts`):** camadas desfocadas e luzes são desenhadas direto numa tela 2×, 4× ou 8×
+  menor (o desfoque esconde a diferença) e ampliadas com interpolação bilinear; camadas paradas são guardadas prontas
+  (até ~3 telas Full HD) e a pilha parada de baixo é composta uma vez. O grão com "cintilar" só muda 24 vezes por volta.
+  Por quadro, aqui: Neblina 134 → 33 ms, Raios de luz 122 → 52, Sol poente 78 → 37, Aurora 60 → 43, Portais 62 → 56
+  (também no telão e no editor, que usam o mesmo código).
+- **Letra parada e fundo parado:** depois da animação a letra é desenhada uma vez e só colada; com fundo de cor, degradê
+  ou imagem, os quadros seguintes nem são redesenhados (`EncodeOptions.unchanged`). A aurora sai em meia resolução.
+- **Codificador:** tenta primeiro o da placa de vídeo (`hardwareAcceleration: 'prefer-hardware'`) em cada perfil, e espera
+  espaço na fila pelo evento `dequeue` em vez de ficar perguntando (o que roubava processador do próprio codificador).
+
 Requisitos: Chrome ou Edge recentes (precisam de `VideoEncoder` com H.264). Firefox/Safari mostram um aviso.
 Os vídeos saem em `yuvj420p` (faixa completa), padrão do codificador do Chrome.
 Fidelidade canvas × DOM é medida por `npm run e2e:fidelity` (PSNR por caso, exige ffmpeg).
@@ -436,9 +464,10 @@ Painéis laterais acompanham a largura do monitor (`clamp`), testados de 1280×7
 | Comando | O que faz |
 |---|---|
 | `npm run typecheck` | `tsc --noEmit` (ver limitação na seção 1) |
-| `npm test` | 127 testes unitários: proporção do fundo (validação e tamanho do vídeo), "Afastar" (centros por linha e bloco, entrada e saída), backup (ZIP de ida e volta, deflate), camada de mídia, idiomas (marcadores e cobertura do dicionário), easing, motor de animação, divisão de letras, atalhos, estilo Impacto, palavras, camadas, troca de cor (sequência, início, grupos, migração), proporção, fundos do Estúdio (loop sem emenda, validação, modelos, cópia) |
-| `npm run build && npm run e2e` | 49 etapas no navegador contra o build de produção (ver abaixo) |
+| `npm test` | 129 testes unitários: leitura de MP4 do fundo em vídeo (quadros B, quadros-chave, arquivo cortado), proporção do fundo (validação e tamanho do vídeo), "Afastar" (centros por linha e bloco, entrada e saída), backup (ZIP de ida e volta, deflate), camada de mídia, idiomas (marcadores e cobertura do dicionário), easing, motor de animação, divisão de letras, atalhos, estilo Impacto, palavras, camadas, troca de cor (sequência, início, grupos, migração), proporção, fundos do Estúdio (loop sem emenda, validação, modelos, cópia) |
+| `npm run build && npm run e2e` | 51 etapas no navegador contra o build de produção (ver abaixo) |
 | `npm run e2e:fidelity` | compara o desenho em canvas (vídeo) com o DOM do editor (PSNR; exige ffmpeg) |
+| `node e2e/bench.mjs` | mede a exportação por quadro (fundo, letra, codificador) e por camada dos fundos do Estúdio |
 
 O e2e (`e2e/run.mjs`) cria um louvor pela interface, edita e confere a persistência após recarregar,
 testa desfazer, abre operador e telão em duas páginas, confere a sincronia, mede o Motion Blur
@@ -460,7 +489,8 @@ palco, caixa livre, vídeo com loop igualado e exportado em 75 quadros, fundo sa
 restaurar num navegador vazio com tudo igual, restaurar de novo sem duplicar) e o celular (390×844 com toque: abas da biblioteca, do editor e do estúdio, sem rolagem
 lateral, deslizar e tela cheia na apresentação, troca para "Computador" e de volta; e o computador sem nada de celular), o "Afastar" (palavras das pontas puxadas para o centro no meio da entrada, no lugar
 no fim), a duração escolhida e as fontes de igreja (catálogo, Bebas Neue carregada de verdade, peso salvo) e a proporção do fundo (palco e miniatura
-em 9:16, vídeo 720 × 1280). Termina conferindo que não houve erros de console.
+em 9:16, vídeo 720 × 1280), a geração em segundo plano (Worker; o vídeo sai igual ao gerado na página, PSNR > 40 dB) e o
+fundo em vídeo MP4 com quadros B (cada quadro exportado é o quadro certo do original, inclusive depois de dar a volta). Termina conferindo que não houve erros de console.
 
 O build **falha** se `sw.js` sair com marcadores sem substituir — um bug anterior fazia o service
 worker não registrar e o modo offline nunca funcionava, sem nenhum aviso.

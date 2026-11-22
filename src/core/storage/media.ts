@@ -1,3 +1,4 @@
+import { fontSet } from '../canvas';
 import { uid } from '../ids';
 import type { MediaRecord } from '../types';
 import { dbDelete, dbGet, dbGetAll, dbPut } from './db';
@@ -164,7 +165,7 @@ export async function loadCustomFonts(): Promise<{ id: string; family: string; n
     try {
       const face = new FontFace(family, await f.blob.arrayBuffer());
       await face.load();
-      document.fonts.add(face);
+      fontSet().add(face);
       loadedFonts.add(f.id);
     } catch (err) {
       console.warn('[fonts] falha ao carregar', f.name, err);

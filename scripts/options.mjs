@@ -3,6 +3,9 @@ import { join, resolve } from 'node:path';
 
 const root = resolve(import.meta.dirname, '..');
 
+/** Worker do gerador de vídeo: bundle à parte (sem React), carregado pela página com `new Worker(...)`. */
+export const workerEntry = join(root, 'src/core/export/worker.ts');
+
 export const buildOptions = {
   entryPoints: { app: join(root, 'src/main.tsx') },
   bundle: true,

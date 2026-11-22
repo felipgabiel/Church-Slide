@@ -18,6 +18,8 @@ export interface JobProgress {
   total: number;
   name: string;
   fraction: number;
+  /** vídeos do louvor: trechos sendo gerados agora, ao mesmo tempo (id → fração); `index` = quantos já ficaram prontos */
+  active?: Record<string, number>;
 }
 
 export interface ExportJobState {

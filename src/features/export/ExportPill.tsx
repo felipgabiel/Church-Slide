@@ -16,7 +16,7 @@ export function ExportPill() {
   const dialog = useStore(exportJobs, (s) => s.dialog);
   if (!job || dialog === job.kind || (job.status === 'done' && job.seen)) return null;
 
-  const pct = job.progress ? Math.round(((job.progress.index + job.progress.fraction) / Math.max(1, job.progress.total)) * 100) : 0;
+  const pct = job.progress ? Math.min(100, Math.round(((job.progress.index + job.progress.fraction) / Math.max(1, job.progress.total)) * 100)) : 0;
   const open = () => {
     if (job.kind === 'song') {
       navigate(paths.edit(job.ownerId));
@@ -56,7 +56,7 @@ export function ExportPill() {
             <span className="xpill-bar">
               <i style={{ width: `${pct}%` }} />
             </span>
-            <small>{job.progress ? tr('{0} de {1} · {2}%', job.progress.index + 1, job.progress.total, pct) : tr('Preparando…')}</small>
+            <small>{job.progress ? tr('{0} de {1} · {2}%', Math.min(job.progress.index + 1, job.progress.total), job.progress.total, pct) : tr('Preparando…')}</small>
           </>
         )}
         {job.status === 'error' && <small>{job.error}</small>}

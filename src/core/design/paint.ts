@@ -1,4 +1,5 @@
 import type { BackgroundDesign, DesignBlend, DesignFill, DesignLayer } from '../types';
+import { makeCanvas } from '../canvas';
 import { frac, hashString, layerState, rng, twinkleAlpha, type LayerState } from './motion';
 
 /**
@@ -36,12 +37,7 @@ export interface DesignMediaSource {
   frame(id: string): MediaFrame | null;
 }
 
-function canvas(w: number, h: number): HTMLCanvasElement {
-  const c = document.createElement('canvas');
-  c.width = Math.max(1, Math.round(w));
-  c.height = Math.max(1, Math.round(h));
-  return c;
-}
+const canvas = makeCanvas;
 
 function rgbaHex(hex: string, a: number): string {
   const n = parseInt(hex.slice(1, 7), 16);
@@ -130,11 +126,42 @@ export const isPlaced = (l: DesignLayer) =>
 /** Ids de imagens e vídeos usados pelas camadas de um fundo. */
 export const designMediaIds = (d: BackgroundDesign): string[] => [...new Set(d.layers.filter((l) => l.kind === 'media' && l.mediaId).map((l) => l.mediaId!))];
 
+/** Fator de redução para desenhar uma camada desfocada (o desfoque esconde a resolução menor). */
+function blurScale(px: number): number {
+  if (px <= 2) return 1;
+  return px >= 40 ? 8 : px >= 20 ? 4 : 2;
+}
+
+/**
+ * Resolução em que uma camada é desenhada (1 = tela cheia). Desfocadas e luzes (que são só degradê suave)
+ * saem numa tela menor e são ampliadas ao compor: a diferença não aparece e o desenho fica várias vezes mais leve.
+ */
+function layerScale(layer: DesignLayer, px: number, h: number): number {
+  const d = blurScale(px);
+  if (layer.kind !== 'glow') return d;
+  const size = (Math.min(layer.w, layer.h) / 100) * h;
+  return Math.max(d, size >= 0.3 * h ? 4 : size >= 0.08 * h ? 2 : 1);
+}
+
+/** Quanto de tela (em pixels) as camadas guardadas podem ocupar: ~3 telas Full HD. */
+const CACHE_BUDGET = 1920 * 1080 * 3;
+
+interface Cached {
+  key: string;
+  cv: HTMLCanvasElement;
+  /** o desenho guardado já está desfocado e reduzido (1 = tela cheia, sem desfoque) */
+  d: number;
+}
+
 export class DesignPainter {
   private a: HTMLCanvasElement;
   private b: HTMLCanvasElement;
-  private small: HTMLCanvasElement;
+  /** telas reduzidas para camadas desfocadas, por fator (2, 4, 8): desenho e desfoque */
+  private smalls = new Map<number, [HTMLCanvasElement, HTMLCanvasElement]>();
   private noise: HTMLCanvasElement | null = null;
+  /** camadas paradas já desenhadas (por id) e a pilha parada de baixo já composta */
+  private cache = new Map<string, Cached>();
+  private base: { key: string; cv: HTMLCanvasElement } | null = null;
   /** imagens e vídeos das camadas "Imagem ou vídeo" (sem fonte, elas não aparecem) */
   media: DesignMediaSource | null = null;
 
@@ -144,68 +171,210 @@ export class DesignPainter {
   ) {
     this.a = canvas(w, h);
     this.b = canvas(w, h);
-    this.small = canvas(w / 2, h / 2);
+  }
+
+  private small(d: number): [HTMLCanvasElement, HTMLCanvasElement] {
+    let s = this.smalls.get(d);
+    if (!s) this.smalls.set(d, (s = [canvas(this.w / d, this.h / d), canvas(this.w / d, this.h / d)]));
+    return s;
+  }
+
+  /**
+   * Chave do desenho de uma camada quando ele não muda de um quadro para o outro (null = muda sempre).
+   * Parada = sem movimento; o grão com "cintilar" só troca de desenho 24 vezes por volta.
+   * Opacidade e mistura não entram: são aplicadas na hora de compor.
+   */
+  private stillKey(layer: DesignLayer, st: LayerState): string | null {
+    if (layer.clip || layer.kind === 'particles' || layer.kind === 'media') return null;
+    const id = JSON.stringify(layer);
+    if (!layer.motions.length) return id;
+    if (layer.kind === 'texture' && layer.texture === 'grain' && layer.motions.every((m) => m.kind === 'twinkle')) {
+      return `${id}|${st.twinkle ? Math.floor(frac(st.twinkle.q) * 24) : 0}`;
+    }
+    return null;
   }
 
   /** Desenha `design` no instante `tSec` (segundos desde o início do loop). */
   draw(ctx: Ctx, design: BackgroundDesign, tSec: number): void {
     const { w, h } = this;
     const p = frac(tSec / Math.max(0.5, design.loopSec));
+    const layers = design.layers.filter((l) => l.visible && l.opacity > 0);
+    const states = layers.map((l) => layerState(l, p));
+    const keys = layers.map((l, i) => this.stillKey(l, states[i]));
     ctx.save();
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = 'source-over';
-    ctx.fillStyle = design.base;
-    ctx.fillRect(0, 0, w, h);
 
-    let layerCv = this.a;
-    let maskCv = this.b;
-    let hasMask = false;
-    for (const layer of design.layers) {
-      if (!layer.visible || layer.opacity <= 0) continue;
-      const st = layerState(layer, p);
-      const lc = layerCv.getContext('2d')!;
-      lc.setTransform(1, 0, 0, 1, 0, 0);
-      lc.globalAlpha = 1;
-      lc.globalCompositeOperation = 'source-over';
-      lc.filter = 'none';
-      lc.clearRect(0, 0, w, h);
-      this.paintLayer(lc, layer, st, p);
-      if (layer.clip && hasMask) {
-        lc.setTransform(1, 0, 0, 1, 0, 0);
-        lc.globalAlpha = 1;
-        lc.globalCompositeOperation = 'destination-in';
-        lc.drawImage(maskCv, 0, 0);
-        lc.globalCompositeOperation = 'source-over';
+    // pilha parada de baixo (cor de base + camadas sem movimento): composta uma vez e reaproveitada.
+    // Para antes de uma camada que serve de molde para a próxima ("recortar"), que precisa dela sozinha.
+    let run = 0;
+    while (run < layers.length && keys[run] !== null && !layers[run].motions.length && !layers[run + 1]?.clip) run++;
+    if (run > 0) {
+      const key = `${design.base}|${keys.slice(0, run).join('|')}|${states.slice(0, run).map((s) => s.alpha).join(',')}`;
+      if (this.base?.key !== key) {
+        const cv = this.base?.cv ?? canvas(w, h);
+        const bc = cv.getContext('2d')!;
+        bc.save();
+        bc.fillStyle = design.base;
+        bc.fillRect(0, 0, w, h);
+        for (let i = 0; i < run; i++) this.layerOnto(bc, layers[i], states[i], p, null, false);
+        bc.restore();
+        this.base = { key, cv };
       }
-      this.composite(ctx, layerCv, layer, st);
-      // a próxima camada com "recortar" usa ESTA como molde (camadas recortadas não viram molde)
-      if (!layer.clip) {
-        const t = maskCv;
-        maskCv = layerCv;
-        layerCv = t;
-        hasMask = true;
-      }
+      ctx.drawImage(this.base.cv, 0, 0);
+    } else {
+      this.base = null;
+      ctx.fillStyle = design.base;
+      ctx.fillRect(0, 0, w, h);
     }
+
+    let mask: HTMLCanvasElement | null = null;
+    const used = new Set<string>();
+    let budget = CACHE_BUDGET;
+    for (let i = run; i < layers.length; i++) {
+      const layer = layers[i];
+      const st = states[i];
+      const feedsClip = !!layers[i + 1]?.clip;
+      const key = keys[i];
+      if (key !== null) {
+        used.add(layer.id);
+        let c = this.cache.get(layer.id);
+        if (c?.key !== key) {
+          const px = (layer.blur / 100) * 0.25 * h;
+          // guarda já desfocada, a não ser que sirva de molde (o molde é a camada sem desfoque)
+          const d = feedsClip ? 1 : layerScale(layer, px, h);
+          const cost = (w / d) * (h / d);
+          if (cost <= budget) {
+            const cv = c && c.cv.width === Math.max(1, Math.round(w / d)) ? c.cv : canvas(w / d, h / d);
+            const cc = cv.getContext('2d')!;
+            cc.setTransform(1, 0, 0, 1, 0, 0);
+            cc.globalAlpha = 1;
+            cc.globalCompositeOperation = 'source-over';
+            cc.filter = 'none';
+            cc.clearRect(0, 0, cv.width, cv.height);
+            this.paintPrepared(cc, layer, st, p, d, px);
+            c = { key, cv, d };
+            this.cache.set(layer.id, c);
+          } else c = undefined;
+        }
+        if (c) {
+          budget -= c.cv.width * c.cv.height;
+          this.blit(ctx, c.cv, layer, st, c.d, c.d === 1 ? (layer.blur / 100) * 0.25 * h : 0);
+          mask = c.d === 1 ? c.cv : null;
+          continue;
+        }
+      }
+      const painted = this.layerOnto(ctx, layer, st, p, mask, feedsClip);
+      if (!layer.clip) mask = painted;
+    }
+    for (const id of this.cache.keys()) if (!used.has(id)) this.cache.delete(id);
     ctx.restore();
   }
 
-  private composite(ctx: Ctx, src: HTMLCanvasElement, layer: DesignLayer, st: LayerState) {
+  /**
+   * Desenha uma camada (com o recorte pelo molde, se pedir) e compõe em `ctx`.
+   * Devolve a tela com a camada sem desfoque, quando ela pode servir de molde para a próxima.
+   */
+  private layerOnto(ctx: Ctx, layer: DesignLayer, st: LayerState, p: number, mask: HTMLCanvasElement | null, feedsClip: boolean): HTMLCanvasElement | null {
     const { w, h } = this;
     const px = (layer.blur / 100) * 0.25 * h;
+    const clipped = layer.clip && !!mask;
+    const d = clipped || feedsClip ? 1 : layerScale(layer, px, h);
+    if (d > 1) {
+      // desfocada e sem recorte: desenha direto numa tela menor (bem mais leve) e amplia ao compor
+      const [s0] = this.small(d);
+      const sc = s0.getContext('2d')!;
+      sc.setTransform(1, 0, 0, 1, 0, 0);
+      sc.globalAlpha = 1;
+      sc.globalCompositeOperation = 'source-over';
+      sc.filter = 'none';
+      sc.clearRect(0, 0, s0.width, s0.height);
+      const out = this.paintPrepared(sc, layer, st, p, d, px);
+      this.blit(ctx, out, layer, st, d, 0);
+      return null;
+    }
+    const cv = mask === this.a ? this.b : this.a;
+    const lc = cv.getContext('2d')!;
+    lc.setTransform(1, 0, 0, 1, 0, 0);
+    lc.globalAlpha = 1;
+    lc.globalCompositeOperation = 'source-over';
+    lc.filter = 'none';
+    lc.clearRect(0, 0, w, h);
+    this.paintLayer(lc, layer, st, p);
+    if (clipped) {
+      lc.setTransform(1, 0, 0, 1, 0, 0);
+      lc.globalAlpha = 1;
+      lc.globalCompositeOperation = 'destination-in';
+      lc.drawImage(mask!, 0, 0);
+      lc.globalCompositeOperation = 'source-over';
+    }
+    this.blit(ctx, cv, layer, st, 1, px);
+    return cv;
+  }
+
+  /**
+   * Desenha a camada em `c` (tela 1/d do tamanho) já desfocada. Com d = 1 e desfoque, fica sem desfoque
+   * (aplicado ao compor). Devolve a tela com o resultado (pode ser a segunda tela reduzida).
+   */
+  private paintPrepared(c: Ctx, layer: DesignLayer, st: LayerState, p: number, d: number, px: number): HTMLCanvasElement {
+    c.save();
+    c.scale(1 / d, 1 / d);
+    this.paintLayer(c, layer, st, p);
+    c.restore();
+    if (d === 1 || px / d < 0.3) return c.canvas;
+    // desfoque na tela reduzida: copia para a outra tela do par com o filtro
+    const pair = this.small(d);
+    const src = c.canvas;
+    const dst = src === pair[0] ? pair[1] : src === pair[1] ? pair[0] : null;
+    if (!dst) {
+      // tela guardada (cache): desfoca no par temporário e copia de volta
+      const [t0] = pair;
+      const tc = t0.getContext('2d')!;
+      tc.setTransform(1, 0, 0, 1, 0, 0);
+      tc.filter = 'none';
+      tc.clearRect(0, 0, t0.width, t0.height);
+      tc.drawImage(src, 0, 0);
+      c.setTransform(1, 0, 0, 1, 0, 0);
+      c.clearRect(0, 0, src.width, src.height);
+      c.filter = `blur(${px / d}px)`;
+      c.drawImage(t0, 0, 0);
+      c.filter = 'none';
+      return src;
+    }
+    const dc = dst.getContext('2d')!;
+    dc.setTransform(1, 0, 0, 1, 0, 0);
+    dc.globalAlpha = 1;
+    dc.globalCompositeOperation = 'source-over';
+    dc.clearRect(0, 0, dst.width, dst.height);
+    dc.filter = `blur(${px / d}px)`;
+    dc.drawImage(src, 0, 0);
+    dc.filter = 'none';
+    return dst;
+  }
+
+  /** Compõe uma camada pronta (tela cheia, ou reduzida 1/d e já desfocada) com opacidade e mistura. */
+  private blit(ctx: Ctx, src: HTMLCanvasElement, layer: DesignLayer, st: LayerState, d: number, px: number) {
+    const { w, h } = this;
     ctx.save();
     ctx.globalAlpha = Math.max(0, Math.min(1, (layer.opacity / 100) * st.alpha));
     ctx.globalCompositeOperation = COMPOSITE[layer.blend];
-    if (px > 2) {
-      // desfoque grande em meia resolução: bem mais leve e visualmente igual (o desfoque esconde a diferença)
-      const s = this.small;
-      const sc = s.getContext('2d')!;
+    if (d > 1) {
+      // ampliação bilinear: o conteúdo já está desfocado, a qualidade "high" só custaria tempo
+      ctx.imageSmoothingQuality = 'low';
+      ctx.drawImage(src, 0, 0, w, h);
+    } else if (px > 2) {
+      // molde desfocado: desfoque em meia resolução, como antes
+      const [s0] = this.small(2);
+      const sc = s0.getContext('2d')!;
       sc.setTransform(1, 0, 0, 1, 0, 0);
-      sc.clearRect(0, 0, s.width, s.height);
+      sc.globalAlpha = 1;
+      sc.globalCompositeOperation = 'source-over';
+      sc.clearRect(0, 0, s0.width, s0.height);
       sc.filter = `blur(${px / 2}px)`;
-      sc.drawImage(src, 0, 0, s.width, s.height);
+      sc.drawImage(src, 0, 0, s0.width, s0.height);
       sc.filter = 'none';
       ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(s, 0, 0, w, h);
+      ctx.drawImage(s0, 0, 0, w, h);
     } else {
       if (px > 0.3) ctx.filter = `blur(${px}px)`;
       ctx.drawImage(src, 0, 0);

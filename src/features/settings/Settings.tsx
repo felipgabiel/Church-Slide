@@ -5,13 +5,14 @@ import { downloadBackup, restoreFromFile } from './backupActions';
 import { LAYOUT_SETTING, type LayoutChoice } from '../../app/formFactor';
 import { LANG, LANGS, setLang, tr, type Lang } from '../../core/i18n';
 import { DEFAULT_SETTINGS, type ExportSettings } from '../../core/export/exportSong';
+import { PARALLEL_SETTING } from '../../core/export/pool';
 import type { FitMode } from '../../core/present/channel';
 import { useSetting } from '../../core/settings';
 import { SNAP_SETTING } from '../../core/snap';
 import { requestPersistence } from '../../core/storage/db';
 import { formatBytes } from '../../core/util';
 import { Button, IconButton } from '../../ui/Button';
-import { Row, Segmented, Slider, Switch } from '../../ui/Controls';
+import { Row, Segmented, Slider, Switch, ToggleRow } from '../../ui/Controls';
 import { Modal } from '../../ui/Modal';
 import { toast } from '../../ui/toast';
 import { ShortcutsEditor } from '../present/ShortcutsEditor';
@@ -166,6 +167,7 @@ function VideoPrefsPane() {
   const [saved, setSaved] = useSetting<VideoPrefs>('export', DEFAULT_SETTINGS);
   const prefs: VideoPrefs = { ...DEFAULT_SETTINGS, ...saved };
   const set = (patch: Partial<VideoPrefs>) => setSaved({ ...prefs, ...patch });
+  const [parallel, setParallel] = useSetting(PARALLEL_SETTING, true);
   return (
     <>
       <h3>{tr('Padrão dos vídeos por trecho')}</h3>
@@ -190,6 +192,13 @@ function VideoPrefsPane() {
         />
       </Row>
       <Slider label={tr('Tempo com a letra parada')} value={prefs.holdSec} min={1} max={30} step={0.5} unit=" s" reset={5} onChange={(v) => set({ holdSec: v })} />
+      <h3>{tr('Velocidade')}</h3>
+      <ToggleRow
+        label={tr('Gerar vários trechos ao mesmo tempo')}
+        hint={tr('Usa os {0} núcleos do processador: os vídeos ficam prontos bem mais rápido. Desligue só se o computador travar enquanto gera.', (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4)}
+        checked={parallel}
+        onChange={setParallel}
+      />
     </>
   );
 }

@@ -41,6 +41,9 @@ Use **Chrome ou Edge** atualizados: foi neles que tudo foi testado. A geração 
   stories e status); o vídeo sai nesse formato.
 - **Alinhar e mover vários:** arrastando, o texto gruda nas bordas, na margem segura e no centro (botão *Ímã* liga e
   desliga; Alt solta na hora). Ctrl + clique seleciona vários textos (ou camadas no Estúdio) para mover e ajustar juntos.
+- **Gerar vídeos mais rápido:** os trechos são gerados vários ao mesmo tempo, um por núcleo do processador, e o fundo em
+  vídeo (MP4) é lido em sequência em vez de "pular" a cada quadro. Se o computador travar enquanto gera, desligue em
+  *Configurações → Vídeos → Gerar vários trechos ao mesmo tempo*.
 - **Fontes:** além das do computador, o site traz embutidas as mais usadas em telões de igreja (Montserrat, Bebas Neue,
   Anton, Oswald, Open Sans, Lato, Raleway, Playfair Display, Great Vibes e outras). Funcionam sem internet e saem iguais
   no vídeo exportado.

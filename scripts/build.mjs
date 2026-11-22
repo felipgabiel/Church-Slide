@@ -3,7 +3,7 @@ import { build } from 'esbuild';
 import { cp, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { join, relative, resolve, sep } from 'node:path';
-import { buildOptions } from './options.mjs';
+import { buildOptions, workerEntry } from './options.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 // O site pronto vai para `docs/`: é a pasta que o GitHub Pages publica (Settings → Pages → main → /docs),
@@ -24,13 +24,29 @@ await rm(dist, { recursive: true, force: true });
 await mkdir(dist, { recursive: true });
 await writeFile(join(dist, '.nojekyll'), ''); // o Pages não deve processar a pasta com Jekyll
 
+// 1º o Worker do gerador de vídeo (nome com hash), depois o app sabendo o nome dele
+const worker = await build({
+  ...buildOptions,
+  entryPoints: { 'export-worker': workerEntry },
+  outdir: join(dist, 'assets'),
+  entryNames: '[name]-[hash]',
+  assetNames: 'asset-[hash]',
+  define: { 'process.env.NODE_ENV': '"production"' },
+  minify: true,
+  sourcemap: false,
+  metafile: true,
+  logLevel: 'warning',
+});
+const workerFile = Object.keys(worker.metafile.outputs).map((p) => relative(dist, resolve(p)).split(sep).join('/')).find((o) => /^assets\/export-worker-.*\.js$/.test(o));
+if (!workerFile) throw new Error('worker do gerador de vídeo não foi gerado');
+
 const result = await build({
   ...buildOptions,
   outdir: join(dist, 'assets'),
   entryNames: '[name]-[hash]',
   chunkNames: 'chunk-[hash]',
   assetNames: 'asset-[hash]',
-  define: { 'process.env.NODE_ENV': '"production"' },
+  define: { 'process.env.NODE_ENV': '"production"', __EXPORT_WORKER__: JSON.stringify(`./${workerFile}`) },
   minify: true,
   sourcemap: false,
   metafile: true,
@@ -67,4 +83,4 @@ await writeFile(join(dist, 'sw.js'), sw);
 
 const size = async (f) => ((await stat(join(dist, f))).size / 1024).toFixed(0);
 console.log(`\n✔ docs/ pronto — versão ${version}`);
-console.log(`  ${js} ${await size(js)} KB · ${css} ${await size(css)} KB · ${precache.length} arquivos no pré-cache`);
+console.log(`  ${js} ${await size(js)} KB · ${css} ${await size(css)} KB · ${workerFile} ${await size(workerFile)} KB · ${precache.length} arquivos no pré-cache`);

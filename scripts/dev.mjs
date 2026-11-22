@@ -2,7 +2,7 @@
 import { context } from 'esbuild';
 import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { buildOptions } from './options.mjs';
+import { buildOptions, workerEntry } from './options.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const out = join(root, '.cache/dev');
@@ -21,11 +21,12 @@ await writeFile(join(out, 'index.html'), html);
 
 const ctx = await context({
   ...buildOptions,
+  entryPoints: { ...buildOptions.entryPoints, 'export-worker': workerEntry },
   entryNames: '[name]',
   outdir: join(out, 'assets'),
   minify: false,
   sourcemap: 'inline',
-  define: { 'process.env.NODE_ENV': '"development"' },
+  define: { 'process.env.NODE_ENV': '"development"', __EXPORT_WORKER__: '"./assets/export-worker.js"' },
 });
 await ctx.watch();
 const { hosts, port: p } = await ctx.serve({ servedir: out, port });

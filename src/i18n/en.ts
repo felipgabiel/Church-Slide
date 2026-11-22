@@ -1141,5 +1141,9 @@ export const en: Record<string, string> = {
   "Vertical: stories, reels, status e celular": "Vertical: stories, reels, status and phone",
   "Proporção do fundo": "Background aspect ratio",
   "O formato da tela deste fundo: muda o palco do Estúdio e o vídeo exportado. Usado num louvor, o fundo se ajusta ao formato do louvor.": "The screen shape of this background: it changes the Studio stage and the exported video. Used in a song, the background adapts to the song's format.",
-  "Cor de base, proporção e duração do loop": "Base color, aspect ratio and loop length"
+  "Cor de base, proporção e duração do loop": "Base color, aspect ratio and loop length",
+  "O gerador em segundo plano parou.": "The background generator stopped.",
+  "{0} de {1} prontos · gerando {2} ao mesmo tempo": "{0} of {1} ready · making {2} at the same time",
+  "Gerar vários trechos ao mesmo tempo": "Make several sections at the same time",
+  "Usa os {0} núcleos do processador: os vídeos ficam prontos bem mais rápido. Desligue só se o computador travar enquanto gera.": "Uses the processor's {0} cores: videos are ready much faster. Turn off only if the computer freezes while generating."
 };

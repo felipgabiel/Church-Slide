@@ -1,3 +1,6 @@
+import { makeCanvas } from '../canvas';
+import { PageOnly } from './pageOnly';
+import { SeqVideo } from './videoFrames';
 import { cubicBezier } from '../anim/easing';
 import { BOKEH } from '../bokeh';
 import { DesignPainter } from '../design/paint';
@@ -213,6 +216,7 @@ export class BackgroundPainter {
   private image: ImageBitmap | null = null;
   private video: HTMLVideoElement | null = null;
   private videoUrl: string | null = null;
+  private seq: SeqVideo | null = null;
   private design: DesignPainter | null = null;
   private designMedia: ExportMedia | null = null;
   /** true se a mídia pedida não pôde ser carregada: o fundo cai para a cor/gradiente */
@@ -223,9 +227,7 @@ export class BackgroundPainter {
     private w: number,
     private h: number,
   ) {
-    this.layer = document.createElement('canvas');
-    this.layer.width = w;
-    this.layer.height = h;
+    this.layer = makeCanvas(w, h);
     this.lctx = this.layer.getContext('2d')!;
     if (bg.kind === 'design' && bg.design) this.design = new DesignPainter(w, h);
   }
@@ -250,6 +252,10 @@ export class BackgroundPainter {
         this.image = await createImageBitmap(rec.blob);
         return;
       }
+      // quadros em sequência (rápido); se o arquivo não permitir, o <video> da página com pulos (lento)
+      this.seq = await SeqVideo.open(rec.blob);
+      if (this.seq) return;
+      if (typeof document === 'undefined') throw new PageOnly();
       const v = document.createElement('video');
       v.muted = true;
       v.playsInline = true;
@@ -262,13 +268,35 @@ export class BackgroundPainter {
       });
       this.video = v;
     } catch (err) {
+      if (err instanceof PageOnly) throw err;
       console.warn('[export] fundo sem mídia:', err);
       this.mediaMissing = true;
     }
   }
 
+  /** Fundo que não muda com o tempo (cor, degradê, imagem): desenhado uma vez e reaproveitado. */
+  private still: HTMLCanvasElement | null = null;
+  get isStill() {
+    const k = this.bg.kind;
+    return k === 'solid' || k === 'gradient' || (k === 'image' && !!this.image) || (k === 'image' && this.mediaMissing) || (k === 'video' && this.mediaMissing);
+  }
+  /** meia resolução para a aurora (só manchas de degradê suave) */
+  private half: HTMLCanvasElement | null = null;
+
   /** Desenha o fundo no instante `t` (segundos) em `ctx` (w × h). */
   async draw(ctx: CanvasRenderingContext2D, t: number): Promise<void> {
+    if (this.isStill) {
+      if (!this.still) {
+        this.still = makeCanvas(this.w, this.h);
+        await this.paint(this.still.getContext('2d', { alpha: false })!, 0);
+      }
+      ctx.drawImage(this.still, 0, 0);
+      return;
+    }
+    await this.paint(ctx, t);
+  }
+
+  private async paint(ctx: CanvasRenderingContext2D, t: number): Promise<void> {
     const { bg, w, h, lctx } = this;
     lctx.clearRect(0, 0, w, h);
     // Fundo animado: como no editor, a cor de base fica FORA do filtro (o filtro vale só para as luzes animadas).
@@ -286,10 +314,28 @@ export class BackgroundPainter {
       this.design.draw(lctx, bg.design, dt);
       isMedia = true;
     } else if (bg.kind === 'animated') {
-      paintAnimated(lctx, bg, w, h, t);
+      if (bg.animated === 'aurora') {
+        // três manchas enormes de degradê: em meia resolução fica igual e custa um quarto
+        const hc = (this.half ??= makeCanvas(Math.ceil(w / 2), Math.ceil(h / 2)));
+        const x = hc.getContext('2d')!;
+        x.setTransform(1, 0, 0, 1, 0, 0);
+        x.clearRect(0, 0, hc.width, hc.height);
+        x.scale(hc.width / w, hc.height / h);
+        paintAnimated(x, bg, w, h, t);
+        lctx.save();
+        lctx.imageSmoothingQuality = 'low';
+        lctx.drawImage(hc, 0, 0, w, h);
+        lctx.restore();
+      } else paintAnimated(lctx, bg, w, h, t);
       isMedia = true;
     } else if (this.image) {
       drawCover(lctx, this.image, this.image.width, this.image.height, w, h, bg);
+      isMedia = true;
+    } else if (this.seq) {
+      const v = this.seq;
+      const target = (t * Math.min(4, Math.max(0.1, bg.speed))) % v.duration; // loop, como no telão
+      const f = await v.frameAt(target);
+      if (f) drawCover(lctx, f, f.displayWidth, f.displayHeight, w, h, bg);
       isMedia = true;
     } else if (this.video) {
       const v = this.video;
@@ -327,6 +373,7 @@ export class BackgroundPainter {
 
   dispose() {
     this.image?.close();
+    this.seq?.close();
     if (this.video) {
       this.video.removeAttribute('src');
       this.video.load();

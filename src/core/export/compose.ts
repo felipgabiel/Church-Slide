@@ -1,3 +1,4 @@
+import { makeCanvas } from '../canvas';
 import { colorAt, colorEnd } from '../anim/colorfx';
 import { getEase, easePeakSpeed } from '../anim/easing';
 import { hasEffect, planTotal, planUnits, unitState, type UnitState } from '../anim/engine';
@@ -109,10 +110,10 @@ export function createCompositor(scene: Scene): Compositor {
   const colorMs = words.reduce((m, w) => (w.fx ? Math.max(m, colorEnd(w.fx, w.parts, enterMs)) : m), 0);
   const animMs = Math.max(enterMs, colorMs);
 
-  const off = document.createElement('canvas');
+  const off = makeCanvas(1, 1);
   const octx = off.getContext('2d')!;
   /** tela à parte para camadas com "inverter cores" */
-  const blend = document.createElement('canvas');
+  const blend = makeCanvas(1, 1);
   const bctx = blend.getContext('2d')!;
 
   const stateOf = (unit: number, t: number): UnitState => {
@@ -188,10 +189,31 @@ export function createCompositor(scene: Scene): Compositor {
     ctx.restore();
   }
 
-  return {
+  /**
+   * Depois da animação a letra fica parada: desenha uma vez numa tela transparente e só cola nos quadros
+   * seguintes (a maior parte do vídeo é a letra parada). "Inverter cores" mistura com o fundo, então fica de fora.
+   */
+  const canFreeze = !layers.some((l) => l?.blend === 'difference');
+  let frozen: HTMLCanvasElement | null = null;
+
+  const self: Compositor = {
     enterMs,
     animMs,
     draw(ctx, tMs) {
+      if (canFreeze && tMs >= animMs) {
+        if (!frozen) {
+          frozen = makeCanvas(W, H);
+          paint(frozen.getContext('2d')!, Math.max(tMs, animMs));
+        }
+        ctx.drawImage(frozen, 0, 0);
+        return;
+      }
+      paint(ctx, tMs);
+    },
+  };
+
+  function paint(ctx: CanvasRenderingContext2D, tMs: number) {
+    {
       const cache = new Map<number, UnitState>();
       const drawOne = (ctx: CanvasRenderingContext2D, wd: WordBox) => {
         let s = cache.get(wd.unit);
@@ -247,7 +269,8 @@ export function createCompositor(scene: Scene): Compositor {
           for (const wd of mine) drawOne(ctx, wd);
         }
       }
-    },
-  };
+    }
+  }
+  return self;
 }
 
